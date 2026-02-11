@@ -34,8 +34,13 @@ db-reset: ## Stop containers and delete all data volumes
 
 # ── Migrations ───────────────────────────────────────────────────────
 
+POSTGRES_DSN ?= postgres://deploypilot:deploypilot@localhost:5432/deploypilot?sslmode=disable
+
 migrate-up: ## Run all pending database migrations
-	@echo "Migrations will be implemented in Step 1.2"
+	migrate -path backend/migrations -database "$(POSTGRES_DSN)" up
 
 migrate-down: ## Rollback the last migration
-	@echo "Migrations will be implemented in Step 1.2"
+	migrate -path backend/migrations -database "$(POSTGRES_DSN)" -verbose down 1
+
+migrate-reset: ## Rollback ALL migrations (caution: drops all tables)
+	migrate -path backend/migrations -database "$(POSTGRES_DSN)" down
