@@ -12,13 +12,17 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+	chimw "github.com/go-chi/chi/v5/middleware"
 	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
 	"github.com/kirtanasridharan/deploypilot/internal/config"
+	"github.com/kirtanasridharan/deploypilot/internal/handler"
+	"github.com/kirtanasridharan/deploypilot/internal/middleware"
+	"github.com/kirtanasridharan/deploypilot/internal/repository/postgres"
+	"github.com/kirtanasridharan/deploypilot/internal/service"
 )
 
 func main() {
@@ -33,7 +37,6 @@ func main() {
 	}
 	defer db.Close()
 
-	// Verify the connection actually works
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
@@ -65,26 +68,46 @@ func main() {
 	}
 	log.Println("Connected to Redis")
 
+	// ── Initialize Layers ───────────────────────────────────────────
+	// Repository layer (database access)
+	userRepo := postgres.NewUserRepo(db)
+
+	// Service layer (business logic)
+	authService := service.NewAuthService(userRepo, rdb, cfg.JWTSecret)
+
+	// Handler layer (HTTP request/response)
+	authHandler := handler.NewAuthHandler(authService)
+
 	// ── Set Up Router ───────────────────────────────────────────────
 	r := chi.NewRouter()
 
-	// Built-in middleware
-	r.Use(middleware.RequestID)  // Adds a unique ID to every request (for tracing)
-	r.Use(middleware.RealIP)     // Extracts the real client IP from proxy headers
-	r.Use(middleware.Logger)     // Logs each request: method, path, status, duration
-	r.Use(middleware.Recoverer) // Catches panics and returns 500 instead of crashing
+	// Global middleware (runs on every request)
+	r.Use(chimw.RequestID)
+	r.Use(chimw.RealIP)
+	r.Use(chimw.Logger)
+	r.Use(chimw.Recoverer)
+	r.Use(middleware.CORS)
 
-	// Health check endpoint — used by Docker/K8s to verify the server is alive
+	// Health check — no auth required
 	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"ok"}`))
 	})
 
-	// API routes will be added here as we build them
+	// API routes
 	r.Route("/api", func(r chi.Router) {
-		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(`{"message":"DeployPilot API v1"}`))
+		// Public routes — no auth needed
+		r.Post("/auth/register", authHandler.Register)
+		r.Post("/auth/login", authHandler.Login)
+		r.Post("/auth/refresh", authHandler.Refresh)
+
+		// Protected routes — require valid JWT
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.Auth(authService))
+
+			r.Get("/auth/me", authHandler.Me)
+
+			// Future: service, deploy, dashboard routes go here
 		})
 	})
 
@@ -97,7 +120,6 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	// Start server in a goroutine so it doesn't block
 	go func() {
 		log.Printf("Server starting on port %s", cfg.ServerPort)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -105,13 +127,11 @@ func main() {
 		}
 	}()
 
-	// Wait for interrupt signal (Ctrl+C or kill)
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	log.Println("Shutting down server...")
 
-	// Give active requests 10 seconds to finish
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -120,8 +140,6 @@ func main() {
 
 	log.Println("Server stopped")
 
-	// Suppress unused variable warnings during early development
-	_ = db
+	// Suppress unused variable warning during early development
 	_ = mongoDB
-	_ = rdb
 }
