@@ -1,0 +1,30 @@
+# Binaries
+bin/
+backend/server
+*.exe
+
+# Environment files
+.env
+.env.local
+.env.production
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Node (frontend - will be added later)
+node_modules/
+.next/
+
+# Go
+vendor/
+
+# Docker volumes (managed by Docker, not committed)
+pgdata/
+mongodata/

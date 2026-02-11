@@ -1,0 +1,49 @@
+# Local development databases — all three run in Docker
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: deploypilot-postgres
+    environment:
+      POSTGRES_USER: deploypilot
+      POSTGRES_PASSWORD: deploypilot
+      POSTGRES_DB: deploypilot
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deploypilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mongo:
+    image: mongo:7
+    container_name: deploypilot-mongo
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: deploypilot
+      MONGO_INITDB_ROOT_PASSWORD: deploypilot
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: deploypilot-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:
+  mongodata:
