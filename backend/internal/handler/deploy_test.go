@@ -13,9 +13,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	_ "github.com/lib/pq"
+	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
+	"github.com/kirtanasridharan/deploypilot/internal/cache"
 	"github.com/kirtanasridharan/deploypilot/internal/handler"
 	"github.com/kirtanasridharan/deploypilot/internal/middleware"
 	mongorepo "github.com/kirtanasridharan/deploypilot/internal/repository/mongo"
@@ -57,11 +59,23 @@ func deployTestSetup(t *testing.T) (*chi.Mux, *service.AuthService) {
 	db.ExecContext(ctx, "DELETE FROM services")
 	db.ExecContext(ctx, "DELETE FROM users")
 
+	// Connect to Redis for cache
+	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Skipf("Redis not available, skipping: %v", err)
+	}
+	t.Cleanup(func() { rdb.Close() })
+	// Clean Redis test keys
+	rdb.FlushDB(ctx)
+
+	appCache := cache.New(rdb, db)
+
 	serviceRepo := postgres.NewServiceRepo(db)
 	deploymentRepo := postgres.NewDeploymentRepo(db)
 	logRepo := mongorepo.NewDeployLogRepo(mongoDB)
-	deployService := service.NewDeployService(serviceRepo, deploymentRepo, logRepo)
+	deployService := service.NewDeployService(serviceRepo, deploymentRepo, logRepo, appCache)
 	deployHandler := handler.NewDeployHandler(deployService)
+	dashboardHandler := handler.NewDashboardHandler(appCache)
 
 	// Build a fresh router with all routes
 	r := chi.NewRouter()
@@ -85,6 +99,8 @@ func deployTestSetup(t *testing.T) (*chi.Mux, *service.AuthService) {
 		r.With(middleware.RequireRole("admin", "developer")).Post("/api/services/{id}/deploy", deployHandler.TriggerDeploy)
 		r.Get("/api/services/{id}/deployments", deployHandler.ListDeployments)
 		r.Get("/api/deployments/{id}/logs", deployHandler.GetDeployLogs)
+
+		r.Get("/api/dashboard/stats", dashboardHandler.GetStats)
 	})
 
 	return r, authService
@@ -335,6 +351,133 @@ func TestDeployLogs_AfterDeploy(t *testing.T) {
 	status := deployments[0]["status"].(string)
 	if status != "success" && status != "failed" {
 		t.Errorf("Expected status success or failed, got %s", status)
+	}
+}
+
+// ── Dashboard Stats Tests ─────────────────────────────────────────
+
+func TestDashboardStats_EmptyState(t *testing.T) {
+	router, _ := deployTestSetup(t)
+
+	token := registerAndGetToken(t, router, "viewer@test.com", "password123")
+
+	w := getWithToken(router, "/api/dashboard/stats", token)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var stats map[string]interface{}
+	json.NewDecoder(w.Body).Decode(&stats)
+
+	// Empty database should return zeros
+	if stats["total_services"].(float64) != 0 {
+		t.Errorf("Expected 0 services, got %v", stats["total_services"])
+	}
+	if stats["total_deployments"].(float64) != 0 {
+		t.Errorf("Expected 0 deployments, got %v", stats["total_deployments"])
+	}
+	if stats["success_rate"].(float64) != 0 {
+		t.Errorf("Expected 0 success_rate, got %v", stats["success_rate"])
+	}
+	// recent_deploys should be an empty array, not null
+	deploys := stats["recent_deploys"].([]interface{})
+	if len(deploys) != 0 {
+		t.Errorf("Expected empty recent_deploys, got %d", len(deploys))
+	}
+}
+
+func TestDashboardStats_AfterServiceCreated(t *testing.T) {
+	router, _ := deployTestSetup(t)
+
+	// Register admin
+	registerAndGetToken(t, router, "admin@test.com", "password123")
+	setUserRole(t, "admin@test.com", "admin")
+	w := postJSON(router, "/api/auth/login", map[string]string{
+		"email": "admin@test.com", "password": "password123",
+	})
+	var loginResp map[string]interface{}
+	json.NewDecoder(w.Body).Decode(&loginResp)
+	token := loginResp["tokens"].(map[string]interface{})["access_token"].(string)
+
+	// Create a service
+	postJSONWithToken(router, "/api/services", map[string]string{
+		"name": "stats-test-svc",
+	}, token)
+
+	// Check stats reflect the new service
+	w = getWithToken(router, "/api/dashboard/stats", token)
+	var stats map[string]interface{}
+	json.NewDecoder(w.Body).Decode(&stats)
+
+	if stats["total_services"].(float64) != 1 {
+		t.Errorf("Expected 1 service, got %v", stats["total_services"])
+	}
+}
+
+func TestDashboardStats_AfterDeploy(t *testing.T) {
+	router, _ := deployTestSetup(t)
+
+	// Register admin + create service + trigger deploy
+	registerAndGetToken(t, router, "admin@test.com", "password123")
+	setUserRole(t, "admin@test.com", "admin")
+	w := postJSON(router, "/api/auth/login", map[string]string{
+		"email": "admin@test.com", "password": "password123",
+	})
+	var loginResp map[string]interface{}
+	json.NewDecoder(w.Body).Decode(&loginResp)
+	token := loginResp["tokens"].(map[string]interface{})["access_token"].(string)
+
+	w = postJSONWithToken(router, "/api/services", map[string]string{
+		"name": "stats-deploy-svc",
+	}, token)
+	var svc map[string]interface{}
+	json.NewDecoder(w.Body).Decode(&svc)
+	svcID := int(svc["id"].(float64))
+
+	// Trigger deploy
+	postJSONWithToken(router, fmt.Sprintf("/api/services/%d/deploy", svcID), map[string]string{
+		"version": "v1.0.0",
+	}, token)
+
+	// Wait for simulation to finish
+	time.Sleep(8 * time.Second)
+
+	// Stats should reflect the completed deploy
+	w = getWithToken(router, "/api/dashboard/stats", token)
+	var stats map[string]interface{}
+	json.NewDecoder(w.Body).Decode(&stats)
+
+	if stats["total_services"].(float64) != 1 {
+		t.Errorf("Expected 1 service, got %v", stats["total_services"])
+	}
+	if stats["total_deployments"].(float64) != 1 {
+		t.Errorf("Expected 1 deployment, got %v", stats["total_deployments"])
+	}
+
+	// Either success or failed — both are valid
+	successCount := stats["success_count"].(float64)
+	failedCount := stats["failed_count"].(float64)
+	if successCount+failedCount != 1 {
+		t.Errorf("Expected 1 total (success+failed), got %v", successCount+failedCount)
+	}
+
+	// Recent deploys should have our deployment
+	deploys := stats["recent_deploys"].([]interface{})
+	if len(deploys) != 1 {
+		t.Errorf("Expected 1 recent deploy, got %d", len(deploys))
+	}
+}
+
+func TestDashboardStats_Unauthenticated(t *testing.T) {
+	router, _ := deployTestSetup(t)
+
+	// No token — should fail
+	req := httptest.NewRequest("GET", "/api/dashboard/stats", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("Expected 401 for unauthenticated, got %d", w.Code)
 	}
 }
 

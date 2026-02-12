@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"time"
 
+	"github.com/kirtanasridharan/deploypilot/internal/cache"
 	"github.com/kirtanasridharan/deploypilot/internal/model"
 	mongorepo "github.com/kirtanasridharan/deploypilot/internal/repository/mongo"
 	"github.com/kirtanasridharan/deploypilot/internal/repository/postgres"
@@ -23,6 +24,7 @@ type DeployService struct {
 	serviceRepo    *postgres.ServiceRepo
 	deploymentRepo *postgres.DeploymentRepo
 	logRepo        *mongorepo.DeployLogRepo
+	cache          *cache.Cache
 }
 
 // NewDeployService creates a new DeployService.
@@ -30,11 +32,13 @@ func NewDeployService(
 	serviceRepo *postgres.ServiceRepo,
 	deploymentRepo *postgres.DeploymentRepo,
 	logRepo *mongorepo.DeployLogRepo,
+	cache *cache.Cache,
 ) *DeployService {
 	return &DeployService{
 		serviceRepo:    serviceRepo,
 		deploymentRepo: deploymentRepo,
 		logRepo:        logRepo,
+		cache:          cache,
 	}
 }
 
@@ -48,7 +52,13 @@ func (s *DeployService) CreateService(ctx context.Context, name, repoURL, enviro
 	if environment == "" {
 		environment = "staging"
 	}
-	return s.serviceRepo.Create(ctx, name, repoURL, environment)
+	svc, err := s.serviceRepo.Create(ctx, name, repoURL, environment)
+	if err != nil {
+		return nil, err
+	}
+	// Service count changed → cached stats are stale
+	s.cache.InvalidateDashboardStats(ctx)
+	return svc, nil
 }
 
 // GetService returns a service by ID.
@@ -77,7 +87,12 @@ func (s *DeployService) DeleteService(ctx context.Context, id int) error {
 	if svc == nil {
 		return ErrServiceNotFound
 	}
-	return s.serviceRepo.Delete(ctx, id)
+	if err := s.serviceRepo.Delete(ctx, id); err != nil {
+		return err
+	}
+	// Service + its deployments removed → cached stats are stale
+	s.cache.InvalidateDashboardStats(ctx)
+	return nil
 }
 
 // ── Deployment Operations ───────────────────────────────────────────
@@ -173,6 +188,9 @@ func (s *DeployService) simulateDeploy(deploymentID, serviceID int) {
 		s.serviceRepo.UpdateStatus(ctx, serviceID, "failed")
 		log.Printf("Deployment %d: failed", deploymentID)
 	}
+
+	// Deployment finished → stats changed (counts, success rate, recent deploys)
+	s.cache.InvalidateDashboardStats(ctx)
 }
 
 // writeLog is a helper that inserts a log line and ignores errors (best-effort logging).

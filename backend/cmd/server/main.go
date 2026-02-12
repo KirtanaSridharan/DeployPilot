@@ -18,6 +18,7 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
+	"github.com/kirtanasridharan/deploypilot/internal/cache"
 	"github.com/kirtanasridharan/deploypilot/internal/config"
 	"github.com/kirtanasridharan/deploypilot/internal/handler"
 	"github.com/kirtanasridharan/deploypilot/internal/middleware"
@@ -76,13 +77,17 @@ func main() {
 	deploymentRepo := postgres.NewDeploymentRepo(db)
 	logRepo := mongorepo.NewDeployLogRepo(mongoDB)
 
+	// Cache layer (Redis + database for cache-aside)
+	appCache := cache.New(rdb, db)
+
 	// Service layer (business logic)
 	authService := service.NewAuthService(userRepo, rdb, cfg.JWTSecret)
-	deployService := service.NewDeployService(serviceRepo, deploymentRepo, logRepo)
+	deployService := service.NewDeployService(serviceRepo, deploymentRepo, logRepo, appCache)
 
 	// Handler layer (HTTP request/response)
 	authHandler := handler.NewAuthHandler(authService)
 	deployHandler := handler.NewDeployHandler(deployService)
+	dashboardHandler := handler.NewDashboardHandler(appCache)
 
 	// ── Set Up Router ───────────────────────────────────────────────
 	r := chi.NewRouter()
@@ -126,6 +131,9 @@ func main() {
 
 			// Deploy logs — everyone can view
 			r.Get("/deployments/{id}/logs", deployHandler.GetDeployLogs)
+
+			// Dashboard — everyone can view aggregated stats
+			r.Get("/dashboard/stats", dashboardHandler.GetStats)
 		})
 	})
 
