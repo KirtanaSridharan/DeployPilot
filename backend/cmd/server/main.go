@@ -21,6 +21,7 @@ import (
 	"github.com/kirtanasridharan/deploypilot/internal/config"
 	"github.com/kirtanasridharan/deploypilot/internal/handler"
 	"github.com/kirtanasridharan/deploypilot/internal/middleware"
+	mongorepo "github.com/kirtanasridharan/deploypilot/internal/repository/mongo"
 	"github.com/kirtanasridharan/deploypilot/internal/repository/postgres"
 	"github.com/kirtanasridharan/deploypilot/internal/service"
 )
@@ -71,12 +72,17 @@ func main() {
 	// ── Initialize Layers ───────────────────────────────────────────
 	// Repository layer (database access)
 	userRepo := postgres.NewUserRepo(db)
+	serviceRepo := postgres.NewServiceRepo(db)
+	deploymentRepo := postgres.NewDeploymentRepo(db)
+	logRepo := mongorepo.NewDeployLogRepo(mongoDB)
 
 	// Service layer (business logic)
 	authService := service.NewAuthService(userRepo, rdb, cfg.JWTSecret)
+	deployService := service.NewDeployService(serviceRepo, deploymentRepo, logRepo)
 
 	// Handler layer (HTTP request/response)
 	authHandler := handler.NewAuthHandler(authService)
+	deployHandler := handler.NewDeployHandler(deployService)
 
 	// ── Set Up Router ───────────────────────────────────────────────
 	r := chi.NewRouter()
@@ -105,9 +111,21 @@ func main() {
 		r.Group(func(r chi.Router) {
 			r.Use(middleware.Auth(authService))
 
+			// Auth
 			r.Get("/auth/me", authHandler.Me)
 
-			// Future: service, deploy, dashboard routes go here
+			// Services — everyone can view, admin can create/delete
+			r.Get("/services", deployHandler.ListServices)
+			r.Get("/services/{id}", deployHandler.GetService)
+			r.With(middleware.RequireRole("admin")).Post("/services", deployHandler.CreateService)
+			r.With(middleware.RequireRole("admin")).Delete("/services/{id}", deployHandler.DeleteService)
+
+			// Deployments — admin+developer can trigger, everyone can view
+			r.With(middleware.RequireRole("admin", "developer")).Post("/services/{id}/deploy", deployHandler.TriggerDeploy)
+			r.Get("/services/{id}/deployments", deployHandler.ListDeployments)
+
+			// Deploy logs — everyone can view
+			r.Get("/deployments/{id}/logs", deployHandler.GetDeployLogs)
 		})
 	})
 
@@ -139,7 +157,4 @@ func main() {
 	}
 
 	log.Println("Server stopped")
-
-	// Suppress unused variable warning during early development
-	_ = mongoDB
 }
